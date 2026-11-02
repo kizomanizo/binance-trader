@@ -73,11 +73,6 @@ function createIdleBotSession() {
     lastAlertAt: 0,
     realizedPnl: 0,
     busy: false,
-    halted: false,
-    haltReason: "",
-    userStopped: false,
-    deskGeneration: 0,
-    floorUsdt: 0,
   };
 }
 
@@ -306,31 +301,18 @@ function roundTripFeePercent() {
   return getTakerFeeRate() * 200;
 }
 
-// The coil book was selling 0.6× the 8-hour range, about 0.6–1%, on a 1-minute wick.
-// A stop under 3% sits inside that noise. Honor a wider saved stop, never a tighter one.
-function clipTargetPercent() {
-  const configured = parseFloat(config.takeProfitPercent);
-  const target = Number.isFinite(configured) && configured > 0 ? configured : 2;
-  return parseFloat(Math.max(0.8, target).toFixed(2));
-}
-
-function clipStopPercent() {
-  const configured = parseFloat(config.stopLossPercent);
-  const stop = Number.isFinite(configured) && configured > 0 ? configured : 3;
-  return parseFloat(Math.max(3, stop).toFixed(2));
-}
-
-function isFifteenMinuteClose(openTimeMs) {
-  const minute = new Date(Number(openTimeMs)).getUTCMinutes();
-  return Number.isFinite(minute) && minute % 15 === 14;
-}
-
+// A 2% target with a 3% stop needs a 60% win rate before fees. Cap the stop
+// inside the target, and refuse a target that cannot clear four round trips.
 function effectiveExits() {
   const fee = roundTripFeePercent();
-  let takeProfit = clipTargetPercent();
+  let takeProfit = parseFloat(config.takeProfitPercent);
+  let stopLoss = parseFloat(config.stopLossPercent);
+  if (!Number.isFinite(takeProfit) || takeProfit <= 0) takeProfit = 2;
+  if (!Number.isFinite(stopLoss) || stopLoss <= 0) stopLoss = 1.5;
   const minTp = Math.max(fee * 4, 0.8);
   if (takeProfit < minTp) takeProfit = minTp;
-  const stopLoss = clipStopPercent();
+  const maxSl = takeProfit * 0.75;
+  if (stopLoss > maxSl) stopLoss = maxSl;
   const breakevenArm = Math.max(fee * 3, takeProfit * 0.5);
   return {
     takeProfit: parseFloat(takeProfit.toFixed(2)),
@@ -517,12 +499,9 @@ function markToMarketBotPositions() {
 let lastSetupNote = "";
 
 function describeBotWatch() {
+  if (lastSetupNote) return lastSetupNote;
   const exits = effectiveExits();
-  const floor = parseFloat(botSession.floorUsdt) || 0;
-  const clip = Number(config.tradeAmountUsdt) || 0;
-  const risk = floor > 0 ? ` · clip $${clip.toFixed(2)} · floor $${floor.toFixed(2)}` : "";
-  const base = lastSetupNote || "Flat · 8h coil break on BTC, ETH, SOL, BNB, XRP";
-  return base + risk;
+  return `Flat · 15m pullback inside a 1h uptrend · TP ${exits.takeProfit}% / SL ${exits.stopLoss}%`;
 }
 
 function getBotStatus() {
@@ -556,10 +535,6 @@ function getBotStatus() {
     usdcWallet: parseFloat(stableSpendable("USDC").total.toFixed(2)),
     defaults: { ...botConfig },
     clipUsdt: config.tradeAmountUsdt,
-    floorUsdt: parseFloat((parseFloat(botSession.floorUsdt) || 0).toFixed(2)),
-    halted: Boolean(botSession.halted),
-    haltReason: botSession.haltReason || "",
-    stocksEnabled: STOCKS_ENABLED,
     bankroll: {
       seedUsdt: parseFloat((seed || 0).toFixed(2)),
       cashUsdt: parseFloat((parseFloat(botBankroll.cashUsdt) || cash).toFixed(2)),
@@ -567,7 +542,7 @@ function getBotStatus() {
   };
 }
 
-function evaluateBotSellSignal(symbol, closePrice, rsi, extreme) {
+function evaluateBotSellSignal(symbol, closePrice, rsi) {
   const pos = botSession.positions[symbol];
   if (!pos || !closePrice) return null;
   const entry = botEntryPrice(pos);
@@ -575,21 +550,29 @@ function evaluateBotSellSignal(symbol, closePrice, rsi, extreme) {
   if (isPeggedSymbol(symbol)) return { type: "FLATTEN_PEG", avgEntryPrice: entry, netPnl };
   if (!entry || netPnl === null) return null;
   if (!parseFloat(pos.openedAt)) {
-    pos.openedAt = parseFloat(botSession.startedAt) || Date.now();
+    // A restored clip has no open time. Stamp the session start so a peg that
+    // never moved can still hit the time stop instead of sitting there forever.
+    pos.openedAt = parseFloat(botSession.startedAt) || Date.now() - 13 * 60 * 60 * 1000;
     persistBotSession();
   }
 
+  const exits = effectiveExits();
   const prevMax = Number.isFinite(parseFloat(pos.maxNetPnl)) ? parseFloat(pos.maxNetPnl) : -Infinity;
   pos.maxNetPnl = Math.max(prevMax, netPnl);
   if (pos.maxNetPnl > prevMax + 0.05) persistBotSession();
 
-  const stopPct = clipStopPercent();
-  const targetPct = clipTargetPercent();
-  const closePnl = ((closePrice - entry) / entry) * 100;
-  if (closePnl >= targetPct) return { type: "TAKE_PROFIT", avgEntryPrice: entry, netPnl };
-  // A 1-minute wick is not a stop. Wait until the 15-minute candle closes through it.
-  if (extreme?.fifteenMinuteClose && closePnl <= -stopPct) {
-    return { type: "STOP_LOSS", avgEntryPrice: entry, netPnl };
+  if (netPnl >= exits.takeProfit) return { type: "TAKE_PROFIT", avgEntryPrice: entry, netPnl };
+  if (typeof rsi === "number" && rsi >= config.rsiOverbought && netPnl >= Math.max(exits.fee * 3, 0.4)) {
+    return { type: "TAKE_PROFIT", avgEntryPrice: entry, netPnl };
+  }
+  if (pos.maxNetPnl >= exits.breakevenArm && netPnl <= Math.max(exits.fee, 0.15) && netPnl < pos.maxNetPnl) {
+    return { type: "BREAKEVEN", avgEntryPrice: entry, netPnl };
+  }
+  if (netPnl <= -exits.stopLoss) return { type: "STOP_LOSS", avgEntryPrice: entry, netPnl };
+
+  const openedAt = parseFloat(pos.openedAt) || 0;
+  if (openedAt && Date.now() - openedAt > 12 * 60 * 60 * 1000 && netPnl < exits.fee) {
+    return { type: "TIME_STOP", avgEntryPrice: entry, netPnl };
   }
   return null;
 }
@@ -682,19 +665,9 @@ const TRADE_PASSWORD = process.env.TRADE_PASSWORD || "admin123";
 
 const SYMBOLS = (process.env.SYMBOLS || "btcusdt,ethusdt,solusdt,dogeusdt,xrpusdt").split(",").map((s) => s.trim().toLowerCase());
 const INTERVAL = "1m";
-const STOCKS_ENABLED = false;
-const DESK_GENERATION = 2;
-const DESK_CLIP_CAP_USDT = 40;
-const DESK_FLOOR_FRACTION = 0.25;
-const DESK_MAX_LOSS_USDT = 8;
 const BOT_UNIVERSE_SIZE = 25;
 const BOT_SCAN_MS = 5 * 60 * 1000;
 const BOT_MIN_QUOTE_VOLUME = 3_000_000;
-const COIL_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"];
-const COIL_BARS = 32;
-const COIL_MIN_WIDTH = 0.6;
-const COIL_MAX_WIDTH = 1.8;
-const COIL_VOL_MULT = 1.25;
 const LEVERAGE_USDT_RE = /(UP|DOWN|BULL|BEAR)USDT$/;
 const STABLE_USDT_PAIRS = new Set(["USDTUSDT", "USDCUSDT", "BUSDUSDT", "TUSDUSDT", "FDUSDUSDT", "DAIUSDT", "USDPUSDT", "USDEUSDT", "USD1USDT"]);
 const PEGGED_BASES = new Set([
@@ -1682,9 +1655,6 @@ async function placeEquityMarketOrder({ ticker, side, usdtAmount, quantity, sell
   const params = { symbol: ticker, side: sideUpper, orderType: "MARKET" };
 
   try {
-    if (!isSell && !STOCKS_ENABLED) {
-      return { success: false, error: "Stock buys are off. This desk trades Spot USDT crypto only." };
-    }
     if (isSell) {
       await refreshStockPositionCache();
       const held = getHeldStockQty(ticker);
@@ -1956,112 +1926,8 @@ function botOpenPositionCount() {
   return Object.keys(botSession.positions || {}).length;
 }
 
-function deskLossFloor(seed) {
-  const base = parseFloat(seed) || 0;
-  if (!(base > 0)) return 0;
-  return parseFloat(Math.max(0, base - DESK_MAX_LOSS_USDT).toFixed(2));
-}
-
-function sessionLossFloor() {
-  const seed = parseFloat(botBankroll.seedUsdt) || parseFloat(botSession.startingEquity) || parseFloat(botSession.budgetUsdt) || 0;
-  return deskLossFloor(seed);
-}
-
-async function enforceLossFloor() {
-  if (!botSession.enabled || botSession.halted || botSession.busy) return false;
-  const equity = (parseFloat(botSession.cashUsdt) || 0) + markToMarketBotPositions().value;
-  const floor = sessionLossFloor();
-  const stored = parseFloat(botSession.floorUsdt) || 0;
-  if (floor > 0 && Math.abs(stored - floor) > 0.009) {
-    const seed = parseFloat(botBankroll.seedUsdt) || parseFloat(botSession.startingEquity) || 0;
-    botSession.floorUsdt = floor;
-    persistBotSession();
-    console.log(`[DESK] loss floor $${floor.toFixed(2)} · halts $${DESK_MAX_LOSS_USDT} under the $${seed.toFixed(2)} seed`);
-    sendTelegramAlert(
-      `🛑 <b>DESK FLOOR MOVED</b>\n\n` +
-        `Halt is now <b>$${floor.toFixed(2)}</b>, $${DESK_MAX_LOSS_USDT} under the $${seed.toFixed(2)} seed.\n` +
-        `Cash is $${equity.toFixed(2)}. The desk stays on until equity tags that floor.`,
-    );
-  }
-  if (!(floor > 0) || equity > floor + 0.05) return false;
-
-  botSession.halted = true;
-  botSession.haltReason = `Equity $${equity.toFixed(2)} hit the $${floor.toFixed(2)} floor.`;
-  botSession.lastAction = botSession.haltReason;
-  persistBotSession();
-  console.log(`[DESK] ${botSession.haltReason}`);
-  await stopBotSession();
-  botSession.halted = true;
-  botSession.userStopped = true;
-  persistBotSession();
-  sendTelegramAlert(
-    `🛑 <b>DESK HALTED</b>\n\n${botSession.haltReason}\nThe desk stays off until you start it again.`,
-  );
-  return true;
-}
-
-function deskClip(usdt) {
-  const quarter = Math.floor(usdt * DESK_FLOOR_FRACTION * 100) / 100;
-  return parseFloat(Math.min(DESK_CLIP_CAP_USDT, Math.max(10, quarter)).toFixed(2));
-}
-
-async function armSpotDesk() {
-  if (botSession.halted || botSession.userStopped) {
-    console.log(`[DESK] left off · ${botSession.haltReason || "stopped by you"}`);
-    return { armed: false, notified: false };
-  }
-  if (botSession.deskGeneration === DESK_GENERATION && botSession.enabled) {
-    await enforceLossFloor();
-    return { armed: true, notified: false };
-  }
-
-  await updateAccountBalances();
-  const usdt = availableBalances.USDT || 0;
-  if (usdt < 10) {
-    console.log(`[DESK] Spot USDT $${usdt.toFixed(2)} is below the $10 minimum.`);
-    return { armed: false, notified: false };
-  }
-
-  const allocation = parseFloat(usdt.toFixed(2));
-  const clip = deskClip(allocation);
-  const floor = deskLossFloor(allocation);
-  config.tradeAmountUsdt = clip;
-  saveSettingToDb("tradeAmountUsdt", clip);
-  alertConfig.stocksTelegramEnabled = false;
-  saveSettingToDb("stocksTelegramEnabled", "false");
-
-  botBankroll = { seedUsdt: allocation, cashUsdt: allocation };
-  persistBotBankroll();
-  botSession = {
-    ...createIdleBotSession(),
-    enabled: true,
-    deskGeneration: DESK_GENERATION,
-    startedAt: Date.now(),
-    budgetUsdt: allocation,
-    alertProfitPercent: 10,
-    alertLossPercent: 25,
-    startingEquity: allocation,
-    cashUsdt: allocation,
-    floorUsdt: floor,
-    lastAction: `Armed · $${allocation.toFixed(2)} USDT · coil on majors · clip $${clip.toFixed(2)} · floor $${floor.toFixed(2)}`,
-  };
-  persistBotSession();
-  console.log(`[DESK] ON · $${allocation.toFixed(2)} USDT · clip $${clip.toFixed(2)} · floor $${floor.toFixed(2)}`);
-  sendTelegramAlert(
-    `🤖 <b>SPOT DESK ON</b>\n\n` +
-      `<b>Capital:</b> $${allocation.toFixed(2)} USDT\n` +
-      `<b>Clip:</b> $${clip.toFixed(2)} · one position\n` +
-      `<b>Floor:</b> $${floor.toFixed(2)} (halts $${DESK_MAX_LOSS_USDT} under the seed)\n` +
-      `<b>Rule:</b> 8h coil break on BTC, ETH, SOL, BNB, XRP while the 1h trend is up\n` +
-      `<b>Stocks:</b> off`,
-  );
-  void scanAutopilotUniverse().catch((err) => console.error("[DESK] scan", err.message));
-  return { armed: true, notified: true };
-}
-
-async function botMaybeBuy(symbol, closePrice, rsi, coil = null) {
+async function botMaybeBuy(symbol, closePrice, rsi) {
   if (!botSession.enabled || botSession.busy) return;
-  if (await enforceLossFloor()) return;
   if (botOpenPositionCount() > 0) return;
 
   const amount = Math.min(config.tradeAmountUsdt, botSession.cashUsdt);
@@ -2096,14 +1962,8 @@ async function botMaybeBuy(symbol, closePrice, rsi, coil = null) {
       orderId: result.orderId,
       openedAt: Date.now(),
       maxNetPnl: 0,
-      takeProfitPct: Number.isFinite(coil?.takeProfitPct) ? coil.takeProfitPct : null,
-      stopLossPct: Number.isFinite(coil?.stopLossPct) ? coil.stopLossPct : null,
-      coilWidth: Number.isFinite(coil?.width) ? coil.width : null,
     };
-    const coilNote = Number.isFinite(coil?.width)
-      ? ` · coil ${coil.width.toFixed(2)}% · target ${coil.takeProfitPct.toFixed(2)}% · stop ${coil.stopLossPct.toFixed(2)}%`
-      : "";
-    botSession.lastAction = `BOUGHT ${result.symbol} $${result.executedUsdt.toFixed(2)}${coilNote}`;
+    botSession.lastAction = `BOUGHT ${result.symbol} $${result.executedUsdt.toFixed(2)}`;
     persistBotSession();
     syncBotBankroll();
 
@@ -2115,9 +1975,6 @@ async function botMaybeBuy(symbol, closePrice, rsi, coil = null) {
         `<b>Spent:</b> $${result.executedUsdt.toFixed(2)} ${result.quoteAsset || pairQuote(result.symbol)}\n` +
         `<b>Price:</b> $${result.executedPrice}\n` +
         `<b>RSI:</b> ${typeof rsi === "number" ? rsi.toFixed(2) : "--"}\n` +
-        (Number.isFinite(coil?.width)
-          ? `<b>Coil:</b> ${coil.width.toFixed(2)}% · target ${coil.takeProfitPct.toFixed(2)}% · stop ${coil.stopLossPct.toFixed(2)}%\n`
-          : "") +
         `<b>Bot cash left:</b> $${botSession.cashUsdt.toFixed(2)}\n` +
         `<b>Order:</b> <code>${result.orderId}</code>`,
     );
@@ -2136,7 +1993,7 @@ async function botMaybeSell(symbol, reason, rsi, { force = false } = {}) {
   const ownedBusy = !botSession.busy;
   botSession.busy = true;
   try {
-    const result = await placeMarketOrder({ symbol, side: "SELL", quantity: pos.qty, sellAll: true, source: "bot" });
+    const result = await placeMarketOrder({ symbol, side: "SELL", quantity: pos.qty, source: "bot" });
     if (!result.success) {
       botSession.lastAction = `SELL failed ${symbol}: ${result.error}`;
       persistBotSession();
@@ -2207,8 +2064,6 @@ async function startBotSession({ budgetUsdt, alertProfitPercent, alertLossPercen
 
   if (hasOpen) {
     botSession.enabled = true;
-    botSession.halted = false;
-    botSession.userStopped = false;
     botSession.alertProfitPercent = alertProfitPercent;
     botSession.alertLossPercent = alertLossPercent;
     botSession.lastAlertKind = null;
@@ -2252,26 +2107,21 @@ async function startBotSession({ budgetUsdt, alertProfitPercent, alertLossPercen
     alertLossPercent,
     startingEquity: allocation,
     cashUsdt: allocation,
-    floorUsdt: deskLossFloor(allocation),
-    halted: false,
-    userStopped: false,
-    deskGeneration: DESK_GENERATION,
     lastAction: carry
-      ? `Armed · carrying $${allocation.toFixed(2)} USDT · waiting for an 8h coil break`
-      : `Armed · $${allocation.toFixed(2)} USDT · waiting for an 8h coil break`,
+      ? `Armed · carrying $${allocation.toFixed(2)} USDT · waiting for a 15m pullback in a 1h uptrend`
+      : `Armed · $${allocation.toFixed(2)} USDT · waiting for a 15m pullback in a 1h uptrend`,
   };
   persistBotSession();
   console.log(
-    `[AUTOPILOT] ON · capital $${allocation.toFixed(2)}${carry ? " (carried)" : ""} · clip $${Number(config.tradeAmountUsdt).toFixed(2)} · 8h coil on ${COIL_SYMBOLS.join(", ")}`,
+    `[AUTOPILOT] ON · capital $${allocation.toFixed(2)}${carry ? " (carried)" : ""} · clip $${Number(config.tradeAmountUsdt).toFixed(2)} · 15m pullback in a 1h uptrend · TP ${effectiveExits().takeProfit}% / SL ${effectiveExits().stopLoss}%`,
   );
   sendTelegramAlert(
     `🤖 <b>AUTOPILOT ON</b>\n\n` +
       `<b>Capital:</b> $${allocation.toFixed(2)} USDT${carry ? " (includes prior session P/L)" : ""}\n` +
       `<b>Clip size:</b> $${Number(config.tradeAmountUsdt).toFixed(2)} (strategy default)\n` +
       `<b>Alerts:</b> +${alertProfitPercent}% / −${alertLossPercent}% session P/L\n` +
-      `<b>Pairs:</b> ${COIL_SYMBOLS.join(", ")}\n` +
-      `<b>Exits:</b> target ${clipTargetPercent()}% on the close. Stop ${clipStopPercent()}% only when a 15-minute candle closes through it.\n` +
-      `<b>Floor:</b> $${deskLossFloor(allocation).toFixed(2)} (halts $${DESK_MAX_LOSS_USDT} under the seed)`,
+      `<b>Pairs:</b> monitored + top ${BOT_UNIVERSE_SIZE} USDT by 24h volume\n` +
+      `<b>Exits:</b> TP ${effectiveExits().takeProfit}% on price (stop capped at ${effectiveExits().stopLoss}%). Pegged coins are sold back to USDT.`,
   );
   void scanAutopilotUniverse().catch((err) => console.error("[AUTOPILOT] scan", err.message));
   return { success: true, resumed: false, status: getBotStatus() };
@@ -2295,12 +2145,9 @@ async function stopBotSession() {
   botBankroll.cashUsdt = parked;
   if (!botBankroll.seedUsdt) botBankroll.seedUsdt = seed;
   persistBotBankroll();
-  botSession.userStopped = true;
-  botSession.lastAction = botSession.halted && botSession.haltReason
-    ? botSession.haltReason
-    : errors.length
-      ? `Stop incomplete · ${errors.join("; ")}`
-      : `Stopped · parked $${parked.toFixed(2)} USDT · session ${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)} · lifetime ${lifetime >= 0 ? "+" : ""}$${lifetime.toFixed(2)}`;
+  botSession.lastAction = errors.length
+    ? `Stop incomplete · ${errors.join("; ")}`
+    : `Stopped · parked $${parked.toFixed(2)} USDT · session ${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)} · lifetime ${lifetime >= 0 ? "+" : ""}$${lifetime.toFixed(2)}`;
   persistBotSession();
   botSession.busy = false;
 
@@ -2458,109 +2305,65 @@ async function flattenPeggedBotPositions() {
   }
 }
 
-function assessCoilBreak(klines15, klines1h, now = Date.now()) {
-  const closed = (klines15 || []).filter((k) => Number(k[6]) < now);
-  if (closed.length < COIL_BARS + 20) return null;
-  const bar = closed[closed.length - 1];
-  const prior = closed.slice(-COIL_BARS - 1, -1);
-  if (prior.length < COIL_BARS) return null;
-
-  let hi = -Infinity;
-  let lo = Infinity;
-  for (const k of prior) {
-    hi = Math.max(hi, parseFloat(k[2]));
-    lo = Math.min(lo, parseFloat(k[3]));
-  }
-  const close = parseFloat(bar[4]);
-  if (!(close > 0) || !(hi > lo)) return null;
-  const width = ((hi - lo) / close) * 100;
-  if (width < COIL_MIN_WIDTH || width > COIL_MAX_WIDTH || !(close > hi)) return null;
-
-  const vols = closed.slice(-20).map((k) => parseFloat(k[5])).filter(Number.isFinite);
-  if (vols.length < 20) return null;
-  const volSma = SMA.calculate({ values: vols, period: 20 });
-  const avgVol = volSma[volSma.length - 1];
-  const lastVol = vols[vols.length - 1];
-  if (!(avgVol > 0) || !(lastVol >= avgVol * COIL_VOL_MULT)) return null;
-
-  const hourly = (klines1h || []).filter((k) => Number(k[6]) <= Number(bar[6]));
-  const closes1h = hourly.slice(-24).map((k) => parseFloat(k[4])).filter(Number.isFinite);
-  if (closes1h.length < 24) return null;
-  const trendSma = SMA.calculate({ values: closes1h, period: 24 });
-  const trend = trendSma[trendSma.length - 1];
-  const lastHour = closes1h[closes1h.length - 1];
-  if (!(trend > 0 && lastHour > trend)) return null;
-
-  const closes15 = closed.map((k) => parseFloat(k[4])).filter(Number.isFinite);
-  const rsiVals = RSI.calculate({ values: closes15, period: 14 });
-  const rsi = rsiVals.length ? rsiVals[rsiVals.length - 1] : null;
-  return {
-    price: close,
-    rsi,
-    width,
-    volMultiple: lastVol / avgVol,
-    closeTime: Number(bar[6]),
-    stopLossPct: clipStopPercent(),
-    takeProfitPct: clipTargetPercent(),
-  };
-}
-
-let coilScanBusy = false;
-
 async function scanAutopilotUniverse() {
-  if (coilScanBusy) return;
-  coilScanBusy = true;
   try {
-    if (botSession.enabled && (await enforceLossFloor())) return;
     await flattenPeggedBotPositions();
     if (botSession.enabled && botOpenPositionCount() > 0) return;
-
-    const universe = COIL_SYMBOLS.filter((symbol) => isTradableUsdtSpot(symbol) && !isPeggedSymbol(symbol));
+    const exits = effectiveExits();
+    const hottest = botSession.enabled ? await pickHottestUsdtSymbols(12) : [];
+    const dashboard = SYMBOLS.map((s) => s.toUpperCase()).filter((s) => isTradableUsdtSpot(s));
+    const seen = new Set();
+    const universe = [];
+    for (const symbol of [...dashboard, ...hottest.map((row) => row.symbol)]) {
+      if (seen.has(symbol) || isPeggedSymbol(symbol)) continue;
+      seen.add(symbol);
+      universe.push(symbol);
+    }
     if (!universe.length) {
-      lastSetupNote = "Flat · coil majors are not tradable yet";
+      lastSetupNote = `Flat · no liquid non-peg pairs · TP ${exits.takeProfit}% / SL ${exits.stopLoss}%`;
       return;
     }
 
     const ready = [];
-    for (const symbol of universe) {
-      try {
-        ensureMarketSlot(symbol, !isDashboardSymbol(symbol));
-        const [k15, k1h] = await Promise.all([fetchKlines(symbol, 80, "15m"), fetchKlines(symbol, 48, "1h")]);
-        subscribeKline(symbol);
-        const setup = assessCoilBreak(k15, k1h);
-        if (setup) ready.push({ symbol, ...setup });
-      } catch (err) {
-        console.warn(`[AUTOPILOT] coil ${symbol} failed:`, err.message);
-      }
+    for (let i = 0; i < universe.length; i += 4) {
+      const batch = universe.slice(i, i + 4);
+      const part = await Promise.all(
+        batch.map(async (symbol) => {
+          try {
+            const hunt = !isDashboardSymbol(symbol);
+            ensureMarketSlot(symbol, hunt);
+            if (hunt) botHuntSymbols.add(symbol);
+            const [k15, k1h] = await Promise.all([fetchKlines(symbol, 40, "15m"), fetchKlines(symbol, 48, "1h")]);
+            subscribeKline(symbol);
+            const setup = assessMomentumPullback(k15, k1h);
+            return setup ? { symbol, ...setup, dashboard: !hunt } : null;
+          } catch (err) {
+            console.warn(`[AUTOPILOT] scan ${symbol} failed:`, err.message);
+            return null;
+          }
+        }),
+      );
+      ready.push(...part.filter(Boolean));
     }
 
-    ready.sort((a, b) => b.volMultiple - a.volMultiple);
-    const preview = ready.map((row) => `${row.symbol} ${row.width.toFixed(2)}%`).join(", ");
-    console.log(`[AUTOPILOT] coils ${ready.length}/${universe.length} · ${preview || "none"}`);
+    ready.sort((a, b) => b.dashboard - a.dashboard || b.trendStrength - a.trendStrength);
+    const preview = ready
+      .slice(0, 3)
+      .map((row) => `${row.symbol} RSI ${row.rsi.toFixed(1)}`)
+      .join(", ");
+    console.log(`[AUTOPILOT] setups ${ready.length}/${universe.length} · ${preview || "none"} · TP ${exits.takeProfit}% / SL ${exits.stopLoss}%`);
     lastSetupNote = ready.length
-      ? `Ready ${ready[0].symbol} coil ${ready[0].width.toFixed(2)}% · target ${ready[0].takeProfitPct.toFixed(2)}% · stop ${ready[0].stopLossPct.toFixed(2)}%`
-      : "Flat · no 8h coil breaking out on BTC, ETH, SOL, BNB, XRP";
+      ? `Ready ${ready[0].symbol} 15m RSI ${ready[0].rsi.toFixed(1)} rising · 1h uptrend`
+      : `Flat · no 15m pullback in a 1h uptrend · TP ${exits.takeProfit}% / SL ${exits.stopLoss}%`;
 
     const now = Date.now();
     const cooldownMs = config.cooldownMinutes * 60 * 1000;
     if (botSession.enabled && botOpenPositionCount() === 0) {
-      const buy = ready.find((row) => {
-        const slot = marketData[row.symbol];
-        if (!slot || slot.lastCoilBar === row.closeTime) return false;
-        return now - (slot.lastSignalTime || 0) > cooldownMs;
-      });
+      const buy = ready.find((row) => now - (marketData[row.symbol]?.lastSignalTime || 0) > cooldownMs);
       if (buy) {
-        console.log(
-          `[AUTOPILOT] COIL ${buy.symbol} width ${buy.width.toFixed(2)}% · target ${buy.takeProfitPct.toFixed(2)}% · stop ${buy.stopLossPct.toFixed(2)}%`,
-        );
-        const slot = marketData[buy.symbol];
-        slot.lastCoilBar = buy.closeTime;
-        slot.lastSignalTime = now;
-        await botMaybeBuy(buy.symbol, buy.price, buy.rsi, {
-          takeProfitPct: buy.takeProfitPct,
-          stopLossPct: buy.stopLossPct,
-          width: buy.width,
-        });
+        console.log(`[AUTOPILOT] BUY ${buy.symbol} 15m RSI ${buy.rsi.toFixed(2)} turning up, price above the 24h average`);
+        marketData[buy.symbol].lastSignalTime = now;
+        await botMaybeBuy(buy.symbol, buy.price, buy.rsi);
       }
       return;
     }
@@ -2571,8 +2374,8 @@ async function scanAutopilotUniverse() {
         const plan = resolveCryptoBuy(row.symbol, config.tradeAmountUsdt);
         if (!plan) continue;
         const slot = marketData[row.symbol];
-        if (!slot || slot.lastCoilBar === row.closeTime || now - slot.lastSignalTime <= cooldownMs) continue;
-        slot.lastCoilBar = row.closeTime;
+        if (!slot || slot.setupArmed || now - slot.lastSignalTime <= cooldownMs) continue;
+        slot.setupArmed = true;
         slot.lastSignalTime = now;
         const usdt = stableSpendable("USDT");
         const usdc = stableSpendable("USDC");
@@ -2580,19 +2383,21 @@ async function scanAutopilotUniverse() {
         sendChannelTelegram(
           "crypto",
           `⚡ <b>BUY SIGNAL (${row.symbol})</b>\n\n` +
-            `<b>Coil:</b> ${row.width.toFixed(2)}% over the last 8 hours, just broken\n` +
+            `<b>15m RSI:</b> ${row.rsi.toFixed(2)} and turning up\n` +
             `<b>Trend:</b> 1h close is above the 24-hour average\n` +
-            `<b>Target / stop:</b> ${row.takeProfitPct.toFixed(2)}% / ${row.stopLossPct.toFixed(2)}%\n` +
             `<b>Price:</b> $${row.price}\n` +
             `<b>Pay with:</b> ${plan.quote}\n` +
             `<b>USDT:</b> $${usdt.total.toFixed(2)} · <b>USDC:</b> $${usdc.total.toFixed(2)}`,
         );
       }
     }
+
+    for (const symbol of universe) {
+      if (ready.some((row) => row.symbol === symbol)) continue;
+      if (marketData[symbol]) marketData[symbol].setupArmed = false;
+    }
   } catch (err) {
     console.error("[AUTOPILOT] universe scan error:", err.message);
-  } finally {
-    coilScanBusy = false;
   }
 }
 
@@ -2638,7 +2443,6 @@ function quoteRangePercent(prices) {
 }
 
 function evaluateStockSignals(symbol, closePrice, volume) {
-  if (!STOCKS_ENABLED) return;
   const target = stockMarketData[symbol];
   if (!target || !Number.isFinite(closePrice)) return;
 
@@ -2945,9 +2749,7 @@ function connectMultiStreamWS() {
         }
 
         if (botSession.enabled && botSession.positions[sym]) {
-          const botSell = evaluateBotSellSignal(sym, closePrice, target.lastRsi, {
-            fifteenMinuteClose: isFifteenMinuteClose(kline.t),
-          });
+          const botSell = evaluateBotSellSignal(sym, closePrice, target.lastRsi);
           const botExits = new Set(["TAKE_PROFIT", "STOP_LOSS", "BREAKEVEN", "TIME_STOP", "FLATTEN_PEG"]);
           if (botExits.has(botSell?.type)) {
             void botMaybeSell(sym, botSell.type, target.lastRsi).catch((err) => console.error("[AUTOPILOT SELL]", err.message));
@@ -3146,16 +2948,6 @@ app.get("/api/alerts", (req, res) => {
 });
 
 app.get("/api/stocks", (req, res) => {
-  if (!STOCKS_ENABLED) {
-    return res.json({
-      success: true,
-      enabled: false,
-      source: "binance",
-      feed: "off",
-      connected: false,
-      stocks: [],
-    });
-  }
   const stocks = STOCK_SYMBOLS.map((symbol) => {
     const data = stockMarketData[symbol];
     const prices = data.prices;
@@ -3369,26 +3161,23 @@ app.use(express.static("public"));
     void scanAutopilotUniverse().catch((err) => console.error("[AUTOPILOT] scan", err.message));
   }, BOT_SCAN_MS);
   await bootstrapHistoricalData();
+  await bootstrapBinanceStocks();
   connectMultiStreamWS();
-  if (STOCKS_ENABLED) {
-    await bootstrapBinanceStocks();
-    await pollBinanceStockQuotes();
-    setInterval(() => {
-      void pollBinanceStockQuotes().catch((err) => console.warn("[BINANCE STOCKS]", err.message));
-    }, 15000);
-  } else {
-    console.log("[DESK] Stock quotes and stock orders are off.");
-  }
-  const desk = await armSpotDesk();
+  await pollBinanceStockQuotes();
+  setInterval(() => {
+    void pollBinanceStockQuotes().catch((err) => console.warn("[BINANCE STOCKS]", err.message));
+  }, 15000);
   setTimeout(() => {
     void scanAutopilotUniverse().catch((err) => console.error("[AUTOPILOT] scan", err.message));
   }, 8000);
 
   app.listen(PORT, async () => {
     console.log(`Terminal running on http://localhost:${PORT}`);
-    console.log(`[AUTOPILOT] stop ${clipStopPercent()}% on a 15-minute close · target ${clipTargetPercent()}%`);
-    if (desk.notified) return;
-    const reason = botSession.haltReason || (botSession.userStopped ? "Desk is off." : "Desk is idle.");
-    await sendTelegramAlert(`🟢 <b>Trader online</b>\n\n${reason}`);
+    const symbolsList = SYMBOLS.map((s) => s.toUpperCase()).join(", ");
+    await sendTelegramAlert(
+      `🟢 <b>Binance Trader Online</b>\n\n` +
+        `Monitoring: <code>${symbolsList}</code>\n` +
+        `Stocks: <code>${STOCK_SYMBOLS.join(", ")}</code>`,
+    );
   });
 })();
