@@ -2081,20 +2081,18 @@ async function startBotSession({ budgetUsdt, alertProfitPercent, alertLossPercen
   }
 
   const parked = parseFloat(botBankroll.cashUsdt) || parseFloat(botSession.cashUsdt) || 0;
-  const carry = parked >= 5;
-  let allocation = budgetUsdt;
-  if (carry && budgetUsdt <= parked + 0.009) {
-    allocation = parseFloat(parked.toFixed(2));
-  } else if (carry && budgetUsdt > parked) {
-    botBankroll.seedUsdt = (parseFloat(botBankroll.seedUsdt) || parked) + (budgetUsdt - parked);
-    allocation = budgetUsdt;
+  const allocation = budgetUsdt;
+  // The typed budget is the bankroll. A smaller number must not be raised back to the old parked pile.
+  if (allocation + 0.009 < parked || !botBankroll.seedUsdt) {
+    botBankroll.seedUsdt = allocation;
+  } else if (allocation > parked + 0.009) {
+    botBankroll.seedUsdt = (parseFloat(botBankroll.seedUsdt) || parked) + (allocation - parked);
   }
 
   if (!stableThatCovers(allocation)) {
     return { success: false, error: insufficientStableMessage(allocation) };
   }
 
-  if (!botBankroll.seedUsdt) botBankroll.seedUsdt = allocation;
   botBankroll.cashUsdt = allocation;
   persistBotBankroll();
 
@@ -2107,17 +2105,15 @@ async function startBotSession({ budgetUsdt, alertProfitPercent, alertLossPercen
     alertLossPercent,
     startingEquity: allocation,
     cashUsdt: allocation,
-    lastAction: carry
-      ? `Armed · carrying $${allocation.toFixed(2)} USDT · waiting for a 15m pullback in a 1h uptrend`
-      : `Armed · $${allocation.toFixed(2)} USDT · waiting for a 15m pullback in a 1h uptrend`,
+    lastAction: `Armed · $${allocation.toFixed(2)} USDT · waiting for a 15m pullback in a 1h uptrend`,
   };
   persistBotSession();
   console.log(
-    `[AUTOPILOT] ON · capital $${allocation.toFixed(2)}${carry ? " (carried)" : ""} · clip $${Number(config.tradeAmountUsdt).toFixed(2)} · 15m pullback in a 1h uptrend · TP ${effectiveExits().takeProfit}% / SL ${effectiveExits().stopLoss}%`,
+    `[AUTOPILOT] ON · capital $${allocation.toFixed(2)} · clip $${Number(config.tradeAmountUsdt).toFixed(2)} · 15m pullback in a 1h uptrend · TP ${effectiveExits().takeProfit}% / SL ${effectiveExits().stopLoss}%`,
   );
   sendTelegramAlert(
     `🤖 <b>AUTOPILOT ON</b>\n\n` +
-      `<b>Capital:</b> $${allocation.toFixed(2)} USDT${carry ? " (includes prior session P/L)" : ""}\n` +
+      `<b>Capital:</b> $${allocation.toFixed(2)} USDT\n` +
       `<b>Clip size:</b> $${Number(config.tradeAmountUsdt).toFixed(2)} (strategy default)\n` +
       `<b>Alerts:</b> +${alertProfitPercent}% / −${alertLossPercent}% session P/L\n` +
       `<b>Pairs:</b> monitored + top ${BOT_UNIVERSE_SIZE} USDT by 24h volume\n` +

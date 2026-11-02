@@ -1137,7 +1137,7 @@
           <label>USDT to auto-trade</label>
           <input type="number" id="bot-budget-input" min="5" max="200" step="0.5" placeholder="20" />
           <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem" id="bot-budget-note">
-            A clip is paid in USDT, or in USDC when USDT is short. Neither a suggestion nor an order is sent unless one of them covers the clip. Next start continues parked Autopilot cash, including prior session P/L.
+            This amount is the whole bankroll. Spot is used first. Funding USDT is moved only to cover a shortfall, and only up to this amount.
           </div>
         </div>
         <div class="form-group">
@@ -1305,13 +1305,14 @@
         const profitInput = document.getElementById("bot-profit-input");
         const lossInput = document.getElementById("bot-loss-input");
         if (budgetInput) {
-          const carried = parseFloat(data.bankroll?.cashUsdt) || parseFloat(data.budgetUsdt) || 0;
-          budgetInput.value = carried >= 5 ? carried : data.defaults?.defaultBudgetUsdt || 20;
+          const chosen = parseFloat(data.defaults?.defaultBudgetUsdt);
+          budgetInput.value = chosen >= 5 ? chosen : 40;
         }
         const budgetNote = document.getElementById("bot-budget-note");
         const carriedCash = parseFloat(data.bankroll?.cashUsdt) || 0;
-        if (budgetNote && carriedCash >= 5) {
-          budgetNote.textContent = `Carrying $${carriedCash.toFixed(2)} from prior Autopilot flatten/sells. Type a larger amount only if you want to add fresh USDT.`;
+        if (budgetNote) {
+          const parked = carriedCash >= 5 ? ` The previous session had parked $${carriedCash.toFixed(2)}; that number is not required.` : "";
+          budgetNote.textContent = `This amount is the whole bankroll. Spot is used first, and Funding USDT is moved only to cover a shortfall.${parked}`;
         }
         if (profitInput) profitInput.value = data.alertProfitPercent || data.defaults?.alertProfitPercent || 3;
         if (lossInput) lossInput.value = data.alertLossPercent || data.defaults?.alertLossPercent || 3;
