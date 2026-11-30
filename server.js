@@ -742,6 +742,177 @@ async function updateAccountBalances() {
   }
 }
 
+const walletSnapshot = { at: 0, rows: [] };
+let walletRefresh = null;
+const tickerPriceCache = {};
+
+async function binanceSignedRequest(method, path, params = {}) {
+  const apiKey = process.env.BINANCE_API_KEY;
+  const secretKey = process.env.BINANCE_SECRET_KEY;
+  if (!apiKey || !secretKey) throw new Error("Missing API keys.");
+  const search = new URLSearchParams();
+  Object.entries({ ...params, timestamp: Date.now(), recvWindow: 60000 }).forEach(([key, value]) => {
+    if (value === undefined || value === null || value === "") return;
+    search.append(key, String(value));
+  });
+  const signature = crypto.createHmac("sha256", secretKey).update(search.toString()).digest("hex");
+  search.append("signature", signature);
+  const response = await fetch(`https://api.binance.com${path}?${search.toString()}`, {
+    method,
+    headers: { "X-MBX-APIKEY": apiKey },
+  });
+  return response.json();
+}
+
+function stockTickerOf(asset) {
+  const raw = String(asset || "").toUpperCase();
+  const compact = raw.replace(/[^A-Z0-9]/g, "");
+  for (const ticker of STOCK_SYMBOLS) {
+    const aliases = [ticker, `${ticker}X`, `${ticker}B`, `B${ticker}`, `${ticker}USDT`];
+    if (aliases.includes(raw) || aliases.includes(compact)) return ticker;
+  }
+  return "";
+}
+
+function classifyHolding(asset, sourceVenue) {
+  const ticker = stockTickerOf(asset);
+  if (ticker) return { asset: ticker, venue: "binance-stock" };
+  return { asset: String(asset || "").toUpperCase(), venue: sourceVenue };
+}
+
+async function fetchSignedHoldings(method, path, params, venue, label) {
+  try {
+    const data = await binanceSignedRequest(method, path, params);
+    if (data?.code && !Array.isArray(data) && !data.balances && !data.list) return [];
+    const rows = Array.isArray(data) ? data : data?.balances || data?.list || [];
+    return rows
+      .map((row) => {
+        const asset = row.asset || row.coin || row.tokenizedAsset || row.symbol;
+        const free = parseFloat(row.free ?? row.available ?? row.qty ?? 0) || 0;
+        const locked = (parseFloat(row.locked) || 0) + (parseFloat(row.freeze ?? row.freezeAmount) || 0);
+        if (!asset || free + locked <= 0.0001) return null;
+        return { ...classifyHolding(asset, venue), free, locked };
+      })
+      .filter(Boolean);
+  } catch (err) {
+    console.warn(`[${label}]`, err.message);
+    return [];
+  }
+}
+
+async function fetchSpotAccountHoldings() {
+  try {
+    const data = await binanceSignedRequest("GET", "/api/v3/account", {});
+    if (!Array.isArray(data?.balances)) return [];
+    return data.balances
+      .map((row) => {
+        const free = parseFloat(row.free) || 0;
+        const locked = parseFloat(row.locked) || 0;
+        if (!row.asset || free + locked <= 0.0001) return null;
+        return { ...classifyHolding(row.asset, "binance-spot"), free, locked };
+      })
+      .filter(Boolean);
+  } catch (err) {
+    console.warn("[BINANCE SPOT HOLDINGS]", err.message);
+    return [];
+  }
+}
+
+async function tickerPrice(symbol) {
+  const sym = String(symbol || "").toUpperCase();
+  const cached = tickerPriceCache[sym];
+  if (cached && Date.now() - cached.at < 30000) return cached.price;
+  try {
+    const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${sym}`);
+    const data = await res.json();
+    const price = parseFloat(data.price);
+    if (Number.isFinite(price) && price > 0) {
+      tickerPriceCache[sym] = { price, at: Date.now() };
+      return price;
+    }
+  } catch (err) {
+    console.warn(`[TICKER ${sym}]`, err.message);
+  }
+  return null;
+}
+
+async function usdPrice(asset) {
+  const upper = String(asset || "").toUpperCase();
+  if (["USDT", "USDC", "USD", "FDUSD", "TUSD", "BUSD", "RLUSD", "USDP"].includes(upper)) return 1;
+  const stockPx = stockMarketData[upper]?.lastPrice;
+  if (Number.isFinite(stockPx) && stockPx > 0) return stockPx;
+  const live = marketData[`${upper}USDT`]?.prices?.slice(-1)[0];
+  if (Number.isFinite(live) && live > 0) return live;
+  return (await tickerPrice(`${upper}USDT`)) || (await tickerPrice(`${upper}XUSDT`)) || 0;
+}
+
+async function collectWalletHoldings() {
+  const [spot, funding, userAssets] = await Promise.all([
+    fetchSpotAccountHoldings(),
+    fetchSignedHoldings("POST", "/sapi/v1/asset/get-funding-asset", {}, "binance-funding", "BINANCE FUNDING"),
+    fetchSignedHoldings("POST", "/sapi/v3/asset/getUserAsset", { needBtcValuation: "false" }, "binance-spot", "BINANCE USER ASSETS"),
+  ]);
+  const merged = new Map();
+  for (const row of [...spot, ...userAssets, ...funding]) {
+    const key = `${row.venue}:${row.asset}`;
+    const prev = merged.get(key);
+    if (prev) {
+      prev.free = Math.max(prev.free, row.free);
+      prev.locked = Math.max(prev.locked, row.locked);
+      continue;
+    }
+    merged.set(key, { ...row });
+  }
+
+  const rows = [];
+  for (const row of merged.values()) {
+    const total = row.free + row.locked;
+    if (total <= 0.0001) continue;
+    const price = await usdPrice(row.asset);
+    const usdValue = total * (price || 0);
+    if (price > 0 && usdValue < 0.2) continue;
+    rows.push({
+      asset: row.asset,
+      free: row.free,
+      locked: row.locked,
+      total,
+      usdValue,
+      venue: row.venue,
+    });
+  }
+  const venueRank = { "binance-stock": 0, "binance-funding": 1, "binance-spot": 2 };
+  rows.sort((a, b) => venueRank[a.venue] - venueRank[b.venue] || b.usdValue - a.usdValue);
+  return rows;
+}
+
+async function refreshWalletSnapshot() {
+  if (walletRefresh) return walletRefresh;
+  walletRefresh = collectWalletHoldings()
+    .then((rows) => {
+      walletSnapshot.at = Date.now();
+      walletSnapshot.rows = rows;
+      const stocks = rows.filter((row) => row.venue === "binance-stock").map((row) => row.asset);
+      console.log(`[HOLDINGS] ${rows.length} rows · stocks ${stocks.join(", ") || "none"}`);
+      return rows;
+    })
+    .catch((err) => {
+      console.warn("[HOLDINGS]", err.message);
+      return walletSnapshot.rows;
+    })
+    .finally(() => {
+      walletRefresh = null;
+    });
+  return walletRefresh;
+}
+
+function heldStockQty(symbol) {
+  const ticker = stockTickerOf(symbol) || String(symbol || "").toUpperCase();
+  return walletSnapshot.rows.reduce((sum, row) => {
+    if (row.venue !== "binance-stock" || row.asset !== ticker) return sum;
+    return sum + row.total;
+  }, 0);
+}
+
 function collectSpotTradeSymbols() {
   const symbols = new Set(SYMBOLS.map((s) => s.toUpperCase()));
 
@@ -1722,14 +1893,17 @@ function processAlpacaBar(msg) {
         `<b>Source:</b> Alpaca Market Data`,
     );
   } else if (rsi >= config.rsiOverbought) {
+    const held = heldStockQty(symbol);
+    if (!(held > 0.0001)) return;
     target.lastSignalTime = now;
     target.lastSignal = "OVERBOUGHT";
     recordStrategyAlert({ symbol, action: "OVERBOUGHT", signalType: "STOCK_OVERBOUGHT", price: closePrice, rsi, source: "stocks" });
     sendChannelTelegram(
       "stocks",
       `📊 <b>STOCK OVERBOUGHT ALERT (${symbol})</b>\n\n` +
+        `<b>Holding:</b> ${held.toFixed(4)} ${symbol}\n` +
         `<b>RSI:</b> ${rsi.toFixed(2)} | <b>Price:</b> $${closePrice}\n` +
-        `<b>Action:</b> Consider evaluating profit targets.`,
+        `<b>Action:</b> You hold this. Consider taking profit.`,
     );
   }
 }
@@ -2029,30 +2203,22 @@ app.get("/api/status", (req, res) => {
 });
 
 app.get("/api/holdings", async (req, res) => {
-  await updateAccountBalances();
-
-  const activeBalances = Object.keys(availableBalances)
-    .filter((asset) => availableBalances[asset] > 0.0001) // Show any asset with balance > 0.0001
-    .map((asset) => {
-      const free = availableBalances[asset];
-      let usdVal = free;
-
-      if (asset !== "USDT" && asset !== "USD") {
-        const pair = `${asset}USDT`;
-        const currentPrice = marketData[pair]?.prices.slice(-1)[0] || 0;
-        usdVal = free * currentPrice;
-      }
-
-      return {
-        asset,
-        free: free.toFixed(4),
-        locked: "0.0000",
-        total: free.toFixed(4),
-        usdValue: usdVal.toFixed(2),
-      };
+  try {
+    const rows = await refreshWalletSnapshot();
+    res.json({
+      success: true,
+      balances: rows.map((row) => ({
+        asset: row.asset,
+        free: row.free.toFixed(4),
+        locked: row.locked.toFixed(4),
+        total: row.total.toFixed(4),
+        usdValue: row.usdValue.toFixed(2),
+        venue: row.venue,
+      })),
     });
-
-  res.json({ success: true, balances: activeBalances });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.get("/api/trades", async (req, res) => {
@@ -2172,6 +2338,10 @@ app.use(express.static("public"));
   await fetchExchangeInfo();
   await updateAccountBalances();
   setInterval(updateAccountBalances, 15000);
+  void refreshWalletSnapshot();
+  setInterval(() => {
+    void refreshWalletSnapshot();
+  }, 60000);
   setInterval(() => {
     if (botSession.enabled) maybeSessionPnlAlert();
   }, 30000);

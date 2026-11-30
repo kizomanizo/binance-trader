@@ -857,7 +857,7 @@
 
         <div class="panel-card">
           <div class="panel-header">
-            <span>💼 Binance Spot Holdings</span>
+            <span>💼 Holdings</span>
             <button class="time-btn" id="refresh-holdings-btn" onclick="fetchHoldings(true)">🔄 Refresh</button>
           </div>
           <table class="holdings-table">
@@ -867,11 +867,12 @@
                 <th>Available</th>
                 <th>Locked</th>
                 <th>Est. USD</th>
+                <th>Wallet</th>
               </tr>
             </thead>
             <tbody id="holdings-body">
               <tr>
-                <td colspan="4" style="color: var(--text-muted)">Loading Spot wallet...</td>
+                <td colspan="5" style="color: var(--text-muted)">Loading Spot, Funding, and stocks...</td>
               </tr>
             </tbody>
           </table>
@@ -1408,6 +1409,7 @@
           const data = await res.json();
 
           if (data.success && data.balances && data.balances.length > 0) {
+            const walletName = (venue) => (venue === "binance-funding" ? "Funding" : venue === "binance-stock" ? "Stock" : "Spot");
             tbody.innerHTML = data.balances
               .map(
                 (b) => `
@@ -1416,32 +1418,33 @@
           <td>${b.free}</td>
           <td style="color:var(--text-muted);">${b.locked}</td>
           <td style="font-weight:700; color:var(--green-up);">$${b.usdValue}</td>
+          <td style="color:var(--text-muted);">${walletName(b.venue)}</td>
         </tr>
       `,
               )
               .join("");
             if (showFeedback) {
               const n = data.balances.length;
-              showToast("Holdings Updated", `Loaded ${n} asset${n === 1 ? "" : "s"} from Binance Spot.`, "success");
+              showToast("Holdings Updated", `Loaded ${n} balance${n === 1 ? "" : "s"} from Spot, Funding, and stocks.`, "success");
             }
           } else {
             tbody.innerHTML = `
         <tr>
-          <td colspan="4" style="color:var(--text-muted); text-align:center; padding:1rem;">
-            No tracked spot balances found (> 0.0001).
+          <td colspan="5" style="color:var(--text-muted); text-align:center; padding:1rem;">
+            No Spot, Funding, or stock balances found.
           </td>
         </tr>`;
             if (showFeedback) {
-              showToast("Holdings Updated", "No tracked spot balances found.", "info");
+              showToast("Holdings Updated", "No balances found.", "info");
             }
           }
         } catch (err) {
           console.error("Holdings error:", err);
           if (tbody) {
-            tbody.innerHTML = `<tr><td colspan="4" style="color:var(--red-down);">Connection Error: Unable to fetch holdings.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="5" style="color:var(--red-down);">Connection Error: Unable to fetch holdings.</td></tr>`;
           }
           if (showFeedback) {
-            showToast("Refresh Failed", "Unable to fetch Binance Spot holdings.", "error");
+            showToast("Refresh Failed", "Unable to fetch holdings.", "error");
           }
         } finally {
           if (btn) {
