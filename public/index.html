@@ -844,10 +844,10 @@
           <div class="panel-header">
             <span>📈 Realized PnL</span>
             <div class="time-toggles">
-              <button class="time-btn" onclick="fetchPnL('day', this)">24H</button>
+              <button class="time-btn active" onclick="fetchPnL('day', this)">24H</button>
               <button class="time-btn" onclick="fetchPnL('week', this)">7D</button>
               <button class="time-btn" onclick="fetchPnL('month', this)">30D</button>
-              <button class="time-btn active" onclick="fetchPnL('all', this)">ALL</button>
+              <button class="time-btn" onclick="fetchPnL('all', this)">ALL</button>
             </div>
           </div>
           <div class="pnl-value" id="pnl-total-val">$0.00</div>
@@ -1454,7 +1454,7 @@
         }
       }
 
-      let currentPnlTf = "all";
+      let currentPnlTf = "day";
 
       async function fetchPnL(tf = currentPnlTf, btn = null) {
         currentPnlTf = tf;
