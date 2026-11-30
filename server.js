@@ -765,7 +765,10 @@ async function binanceSignedRequest(method, path, params = {}) {
 }
 
 function stockTickerOf(asset) {
-  const raw = String(asset || "").toUpperCase();
+  const raw = String(asset || "")
+    .toUpperCase()
+    .replace(/^EQ_/, "")
+    .replace(/^EQ(?=[A-Z])/, "");
   const compact = raw.replace(/[^A-Z0-9]/g, "");
   for (const ticker of STOCK_SYMBOLS) {
     const aliases = [ticker, `${ticker}X`, `${ticker}B`, `B${ticker}`, `${ticker}USDT`];
