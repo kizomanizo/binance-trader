@@ -896,7 +896,7 @@
         <div style="font-weight: 700; margin-bottom: 1rem">⚡ Recent Strategy Alerts</div>
         <div id="logs-list">
           <div class="empty-logs" style="color: var(--text-muted); font-size: 0.85rem; font-style: italic">
-            Listening for triggers... Alerts will show BUY signals when USDT ≥ $<span id="empty-buy-threshold">5.50</span> and SELL signals when holding position ≥ $5.00.
+            Listening for triggers... Alerts will show BUY signals when USDT ≥ $<span id="empty-buy-threshold">50.00</span> and SELL signals when holding position ≥ $5.00.
           </div>
         </div>
         <div class="logs-pager" id="logs-pager" style="display: none">
@@ -987,7 +987,8 @@
 
         <div class="form-group">
           <label>Default Trade Amount (USDT)</label>
-          <input type="number" id="cfg-tradeAmount" step="0.5" placeholder="5.50" />
+          <input type="number" id="cfg-tradeAmount" step="0.5" min="5" max="180" placeholder="50.00" />
+          <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem">Manual buys and each autopilot clip use this size. $50 leaves the rest of the Spot balance in USDT.</div>
         </div>
 
         <div class="form-group">
@@ -1017,7 +1018,7 @@
         <div style="font-weight: 700; color: var(--accent-yellow); margin: 1.1rem 0 0.75rem">🤖 Autopilot defaults</div>
         <div class="form-group">
           <label>Default Autopilot Budget (USDT)</label>
-          <input type="number" id="cfg-botBudget" step="0.5" min="5" max="200" placeholder="20" />
+          <input type="number" id="cfg-botBudget" step="0.5" min="5" max="250" placeholder="150" />
         </div>
         <div class="form-group">
           <label>Session Profit Alert (%)</label>
@@ -1118,8 +1119,8 @@
 
         <div class="form-group" id="bot-budget-group">
           <label>USDT to auto-trade</label>
-          <input type="number" id="bot-budget-input" min="5" max="200" step="0.5" placeholder="20" />
-          <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem">Must be sitting in Spot USDT. Each clip uses the strategy default trade amount.</div>
+          <input type="number" id="bot-budget-input" min="5" max="250" step="0.5" placeholder="150" />
+          <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem">Must be sitting in Spot USDT. Each clip uses the $50 strategy size, so this budget can fund several entries, one at a time.</div>
         </div>
         <div class="form-group">
           <label>Telegram profit alert (%)</label>
@@ -1159,7 +1160,7 @@
       let persistedAlerts = [];
       let lastAlertsFingerprint = "";
       let tradeOutcomes = [];
-      let tradeAmountUsdt = 5.5;
+      let tradeAmountUsdt = 50;
       let lastStrategyConfig = { rsiOversold: 32, rsiOverbought: 70 };
       const lastStockPrices = {};
       let lastBotStatus = { enabled: false, lastAction: "Idle" };
@@ -1167,7 +1168,7 @@
 
       function formatTradeAmount(amount = tradeAmountUsdt) {
         const n = parseFloat(amount);
-        return Number.isFinite(n) ? n.toFixed(2) : "5.50";
+        return Number.isFinite(n) ? n.toFixed(2) : "50.00";
       }
 
       function syncTradeAmount(amount) {
@@ -1282,7 +1283,7 @@
         const budgetInput = document.getElementById("bot-budget-input");
         const profitInput = document.getElementById("bot-profit-input");
         const lossInput = document.getElementById("bot-loss-input");
-        if (budgetInput) budgetInput.value = data.budgetUsdt || data.defaults?.defaultBudgetUsdt || 20;
+        if (budgetInput) budgetInput.value = data.budgetUsdt || data.defaults?.defaultBudgetUsdt || 150;
         if (profitInput) profitInput.value = data.alertProfitPercent || data.defaults?.alertProfitPercent || 3;
         if (lossInput) lossInput.value = data.alertLossPercent || data.defaults?.alertLossPercent || 3;
         fillBotModal(data);
@@ -1787,7 +1788,7 @@
             document.getElementById("cfg-stopLoss").value = data.config.stopLossPercent;
             document.getElementById("cfg-takerFee").value = data.config.takerFeePercent ?? 0.1;
             if (data.botConfig) {
-              document.getElementById("cfg-botBudget").value = data.botConfig.defaultBudgetUsdt ?? 20;
+              document.getElementById("cfg-botBudget").value = data.botConfig.defaultBudgetUsdt ?? 150;
               document.getElementById("cfg-botProfitAlert").value = data.botConfig.alertProfitPercent ?? 3;
               document.getElementById("cfg-botLossAlert").value = data.botConfig.alertLossPercent ?? 3;
             }

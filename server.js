@@ -23,7 +23,7 @@ let config = {
   rsiOversold: 32,
   rsiOverbought: 70,
   volumeSurgeMultiplier: 1.8,
-  tradeAmountUsdt: 5.5,
+  tradeAmountUsdt: 50,
   cooldownMinutes: 5,
   takeProfitPercent: 1.5,
   stopLossPercent: 2.0,
@@ -40,7 +40,7 @@ let alertConfig = {
 };
 
 let botConfig = {
-  defaultBudgetUsdt: 20,
+  defaultBudgetUsdt: 150,
   alertProfitPercent: 3,
   alertLossPercent: 3,
 };
@@ -159,6 +159,16 @@ function loadSettingsFromDb() {
       }
     }
     stmt.free();
+    if (!(Number(config.tradeAmountUsdt) > 5.5)) {
+      config.tradeAmountUsdt = 50;
+      saveSettingToDb("tradeAmountUsdt", config.tradeAmountUsdt);
+      console.log("[SIZING] Trade amount raised to $50 for manual orders and autopilot clips.");
+    }
+    if (!(Number(botConfig.defaultBudgetUsdt) > 20)) {
+      botConfig.defaultBudgetUsdt = 150;
+      saveSettingToDb("defaultBudgetUsdt", botConfig.defaultBudgetUsdt);
+      console.log("[SIZING] Autopilot budget raised to $150.");
+    }
     console.log("Loaded strategy config from DB:", config);
     console.log("Loaded alert config from DB:", alertConfig);
     console.log("Loaded bot config from DB:", botConfig);
@@ -374,7 +384,7 @@ function botCostBasis(pos) {
 }
 
 function sessionLossCap() {
-  const clip = Number(config.tradeAmountUsdt) || 5.5;
+  const clip = Number(config.tradeAmountUsdt) || 50;
   return Math.max(0.25, clip * (BOT_STOP_PCT / 100) * 3);
 }
 
@@ -1269,6 +1279,7 @@ async function placeMarketOrder({ symbol, side, usdtAmount, quantity, sellAll = 
   const isSell = sideUpper === "SELL";
   const clearWallet = isSell && (sellAll || !quantity);
   const tradeAmount = usdtAmount || config.tradeAmountUsdt;
+  const MAX_ORDER_USDT = 180;
   let queryParams = `symbol=${symUpper}&side=${sideUpper}&type=MARKET`;
 
   try {
@@ -1293,7 +1304,10 @@ async function placeMarketOrder({ symbol, side, usdtAmount, quantity, sellAll = 
 
       queryParams += `&quantity=${formattedQty}`;
     } else {
-      queryParams += `&quoteOrderQty=${tradeAmount}`;
+      const sized = parseFloat(tradeAmount);
+      if (!Number.isFinite(sized) || sized < 5) return { success: false, error: "Order size must be at least $5." };
+      if (sized > MAX_ORDER_USDT) return { success: false, error: `Order size is capped at $${MAX_ORDER_USDT} USDT.` };
+      queryParams += `&quoteOrderQty=${sized}`;
     }
 
     const timestamp = Date.now();
@@ -1514,7 +1528,7 @@ function parseBotBudget(value) {
   const n = parseFloat(value);
   if (!Number.isFinite(n)) return { error: "Enter a USDT budget." };
   if (n < 5) return { error: "Autopilot budget must be at least $5 (Binance min notional)." };
-  if (n > 200) return { error: "Autopilot budget is capped at $200 for this terminal." };
+  if (n > 250) return { error: "Autopilot budget is capped at $250 for this terminal." };
   return { value: parseFloat(n.toFixed(2)) };
 }
 
@@ -2335,6 +2349,13 @@ app.post("/api/settings", express.json(), (req, res) => {
   const hasBot = botSettings && typeof botSettings === "object";
   if (!hasStrategy && !hasAlerts && !hasBot) {
     return res.status(400).json({ success: false, error: "Invalid settings payload." });
+  }
+
+  if (hasStrategy && settings.tradeAmountUsdt != null) {
+    const sized = parseFloat(settings.tradeAmountUsdt);
+    if (!Number.isFinite(sized) || sized < 5 || sized > 180) {
+      return res.status(400).json({ success: false, error: "Trade amount must be between $5 and $180." });
+    }
   }
 
   if (hasStrategy) {
